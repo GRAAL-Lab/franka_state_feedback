@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+
+import math
+
+from fer_msgs.msg import DynamicControlData
+from franka_state_feedback.msg import JointSample
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.time import Time
+from sensor_msgs.msg import JointState
+
+
+PERIOD_NS = 10_000_000
+DT = PERIOD_NS / 1e9
+HOME = (0.0, -math.pi / 4, 0.0, -3 * math.pi / 4, 0.0, math.pi / 2, math.pi / 4)
+
+
+def initial_position(index):
+    return 0.15 if index == 0 else HOME[index]
+
+
+class LinearPlant:
+    def __init__(self, indices):
+        self.position = [initial_position(index) for index in indices]
+        self.velocity = [0.0] * len(indices)
+
+    def step(self, accelerations):
+        for i, acceleration in enumerate(accelerations):
+            # Forward Euler uses the velocity at the start of the step.
+            self.position[i] += DT * self.velocity[i]
+            self.velocity[i] += DT * acceleration
+
+    def state(self):
+        return self.position, self.velocity
+
+
+class BulletPlant:
+    def __init__(self, indices, gui):
+        try:
+            from pybullet_utils.bullet_client import BulletClient
+            import pybullet
+            import pybullet_data
+        except ImportError as error:
+            raise RuntimeError('Install pybullet to use backend:=pybullet. See the README.') from error
+
+        self.bullet = BulletClient(connection_mode=pybullet.GUI if gui else pybullet.DIRECT)
+        self.bullet.setAdditionalSearchPath(pybullet_data.getDataPath())
+        self.bullet.setTimeStep(DT)
+        self.bullet.setGravity(0, 0, -9.81)
+        self.bullet.loadURDF('plane.urdf')
+        self.robot = self.bullet.loadURDF('franka_panda/panda.urdf', useFixedBase=True)
+        if gui:
+            self.bullet.resetDebugVisualizerCamera(1.6, 55, -22, [0.0, 0.0, 0.45])
+
+        self.joints = []
+        for joint in range(self.bullet.getNumJoints(self.robot)):
+            # Fixed joints have no generalized position index in the URDF model.
+            if self.bullet.getJointInfo(self.robot, joint)[3] >= 0:
+                self.joints.append(joint)
+        self.indices = indices
+        self.selected_joints = [self.joints[index] for index in indices]
+        self.home = [*HOME, 0.02, 0.02]
+        initial = self.home.copy()
+        for index in indices:
+            initial[index] = initial_position(index)
+        for joint, position in zip(self.joints, initial, strict=True):
+            self.bullet.resetJointState(self.robot, joint, position)
+
+        # Remove Bullet's default velocity motors before applying joint torques.
+        self.bullet.setJointMotorControlArray(
+            self.robot, self.joints, self.bullet.VELOCITY_CONTROL, forces=[0.0] * len(self.joints)
+        )
+
+    def step(self, accelerations):
+        joints = self.bullet.getJointStates(self.robot, self.joints)
+        position = [state[0] for state in joints]
+        velocity = [state[1] for state in joints]
+
+        # Hold inactive joints near home and apply acceleration commands to the selected joints.
+        desired = [80.0 * (ref - q) - 18.0 * dq
+                   for ref, q, dq in zip(self.home, position, velocity)]
+        for index, acceleration in zip(self.indices, accelerations, strict=True):
+            desired[index] = acceleration
+        torque = self.bullet.calculateInverseDynamics(self.robot, position, velocity, desired)
+        self.bullet.setJointMotorControlArray(
+            self.robot, self.joints, self.bullet.TORQUE_CONTROL, forces=torque
+        )
+        self.bullet.stepSimulation()
+
+    def state(self):
+        joints = self.bullet.getJointStates(self.robot, self.selected_joints)
+        return [joint[0] for joint in joints], [joint[1] for joint in joints]
+
+
+class Simulator(Node):
+    def __init__(self):
+        super().__init__('simulator')
+        backend = self.declare_parameter('backend', 'linear').value
+        gui = self.declare_parameter('gui', False).value
+        joints = self.declare_parameter('joints', [1, 2, 4]).value
+        if (not joints or len(set(joints)) != len(joints)
+                or any(not 1 <= joint <= len(HOME) for joint in joints)):
+            raise ValueError('joints must contain unique Panda joint numbers from 1 through 7')
+        self.indices = [joint - 1 for joint in joints]
+        self.names = [f'panda_joint{joint}' for joint in joints]
+        if backend == 'linear':
+            self.plant = LinearPlant(self.indices)
+        elif backend == 'pybullet':
+            self.plant = BulletPlant(self.indices, gui)
+        else:
+            raise ValueError('backend must be linear or pybullet')
+
+        self.accelerations = [0.0] * len(joints)
+        self.step = 0
+        self.start_ns = self.get_clock().now().nanoseconds
+        self.sample_pub = self.create_publisher(JointSample, 'joint_sample', 1)
+        self.truth_pub = self.create_publisher(JointState, 'true_joint_state', 1)
+        self.create_subscription(DynamicControlData, 'acceleration_reference', self.set_command, 1)
+        self.create_timer(DT, self.tick)
+
+    def set_command(self, command):
+        accelerations = [command.joint_accelerations[index] for index in self.indices]
+        if command.control_enabled and all(math.isfinite(value) for value in accelerations):
+            self.accelerations = accelerations
+        else:
+            self.accelerations = [0.0] * len(self.indices)
+
+    def tick(self):
+        if isinstance(self.plant, BulletPlant) and not self.plant.bullet.isConnected():
+            rclpy.try_shutdown()
+            return
+
+        applied = self.accelerations if self.step else [0.0] * len(self.indices)
+        if self.step:
+            self.plant.step(applied)
+        position, velocity = self.plant.state()
+        stamp = Time(nanoseconds=self.start_ns + self.step * PERIOD_NS).to_msg()
+
+        sample = JointSample(step=self.step, name=self.names, position=position, applied_acceleration=applied)
+        sample.header.stamp = stamp
+        sample.header.frame_id = 'panda_link0'
+        self.sample_pub.publish(sample)
+
+        truth = JointState(header=sample.header, name=self.names, position=position, velocity=velocity)
+        self.truth_pub.publish(truth)
+        self.step += 1
+
+
+def main():
+    rclpy.init()
+    node = None
+    try:
+        node = Simulator()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

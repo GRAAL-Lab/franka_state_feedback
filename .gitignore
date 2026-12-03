@@ -1,0 +1,9 @@
+/build/
+/install/
+/log/
+/.venv*/
+__pycache__/
+*.py[cod]
+TEACHER_NOTES.md
+src/controller.cpp
+src/observer.cpp
